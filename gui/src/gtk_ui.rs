@@ -5,10 +5,10 @@
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
@@ -48,12 +48,15 @@ struct Ui {
     rpm: gtk::Scale,
     caratula: gtk::Entry,
     crear: gtk::Button,
-    girando: gtk::Spinner,
+    cancelar: gtk::Button,
+    avance: gtk::ProgressBar,
     estado: gtk::Label,
     abrir: gtk::Button,
     registro: gtk::TextView,
     registro_caja: gtk::ScrolledWindow,
     ocupado: Cell<bool>,
+    /// Entrada del programa en marcha: al soltarla (o al cerrar la ventana), se cancela.
+    en_marcha: RefCell<Option<ChildStdin>>,
 }
 
 /// Ruta del programa de línea de comandos: junto a esta ventana o en el PATH.
@@ -137,7 +140,7 @@ impl Ui {
     }
 
     fn argumentos(&self) -> Vec<String> {
-        let mut a = vec![texto(&self.cancion)];
+        let mut a = vec!["--ventana".into(), texto(&self.cancion)];
         let mut par = |opcion: &str, valor: String| {
             a.push(opcion.to_string());
             a.push(valor);
@@ -189,12 +192,9 @@ impl Ui {
         self.ocupado.set(ocupado);
         self.formulario.set_sensitive(!ocupado);
         self.crear.set_sensitive(!ocupado);
-        self.girando.set_visible(ocupado);
-        if ocupado {
-            self.girando.start();
-        } else {
-            self.girando.stop();
-        }
+        self.cancelar.set_visible(ocupado);
+        self.avance.set_visible(ocupado);
+        self.avance.set_fraction(0.0);
     }
 
     /// Muestra u oculta las secciones según lo que se haya pedido.
@@ -253,20 +253,17 @@ fn empezar(ui: &Rc<Ui>) {
     ui.registro_caja.set_visible(true);
     ui.abrir.set_visible(false);
     ui.estado.set_text("Trabajando…");
+    let mut orden = Command::new(programa());
+    orden.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut hijo = match orden.spawn() {
+        Ok(h) => h,
+        Err(e) => return ui.estado.set_text(&format!("No se pudo ejecutar musika: {e}")),
+    };
+    *ui.en_marcha.borrow_mut() = hijo.stdin.take();
     ui.poner_ocupado(true);
 
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let mut orden = Command::new(programa());
-        orden.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut hijo = match orden.spawn() {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = tx.send(Aviso::Linea(format!("No se pudo ejecutar musika: {e}")));
-                let _ = tx.send(Aviso::Fin(false));
-                return;
-            }
-        };
         // Los errores llegan por un hilo aparte para no bloquear la salida normal.
         let errores = hijo.stderr.take().map(|err| {
             let tx: Sender<Aviso> = tx.clone();
@@ -290,20 +287,39 @@ fn empezar(ui: &Rc<Ui>) {
 
     let ui = ui.clone();
     let inicio = Instant::now();
+    let mut faltan = None;
     glib::timeout_add_local(Duration::from_millis(150), move || {
         for aviso in rx.try_iter() {
             match aviso {
+                // «PROGRESO <tanto por ciento> <tiempo que falta>»
+                Aviso::Linea(l) if l.starts_with("PROGRESO ") => {
+                    let mut p = l.split(' ').skip(1);
+                    let pct: f64 = p.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                    ui.avance.set_fraction(pct / 100.0);
+                    faltan = p.next().map(|t| format!("Creando el vídeo… {pct:.0} %, faltan {t}"));
+                }
                 Aviso::Linea(l) => ui.anotar(&l),
                 Aviso::Fin(bien) => {
+                    let cancelado = ui.en_marcha.borrow_mut().take().is_none();
                     ui.poner_ocupado(false);
-                    ui.estado.set_text(if bien { "Hecho." } else { "Ha fallado; mira el detalle abajo." });
+                    ui.estado.set_text(match (bien, cancelado) {
+                        (true, _) => "Hecho.",
+                        (_, true) => "Cancelado.",
+                        _ => "Ha fallado; mira el detalle abajo.",
+                    });
                     ui.abrir.set_visible(bien);
                     return glib::ControlFlow::Break;
                 }
             }
         }
-        let s = inicio.elapsed().as_secs();
-        ui.estado.set_text(&format!("Trabajando… {:02}:{:02}", s / 60, s % 60));
+        if ui.en_marcha.borrow().is_none() {
+            ui.estado.set_text("Cancelando…");
+        } else if let Some(t) = &faltan {
+            ui.estado.set_text(t);
+        } else {
+            let s = inicio.elapsed().as_secs();
+            ui.estado.set_text(&format!("Trabajando… {:02}:{:02}", s / 60, s % 60));
+        }
         glib::ControlFlow::Continue
     });
 }
@@ -398,8 +414,10 @@ fn construir(app: &gtk::Application) {
     // ── Acciones y registro ──
     let crear = gtk::Button::with_label("Crear");
     crear.add_css_class("suggested-action");
-    let girando = gtk::Spinner::new();
-    girando.set_visible(false);
+    let cancelar = gtk::Button::with_label("Cancelar");
+    cancelar.set_visible(false);
+    let avance = gtk::ProgressBar::new();
+    avance.set_visible(false);
     let estado = etiqueta("");
     estado.set_hexpand(true);
     estado.set_wrap(true);
@@ -407,7 +425,7 @@ fn construir(app: &gtk::Application) {
     abrir.set_visible(false);
     let acciones = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     acciones.append(&crear);
-    acciones.append(&girando);
+    acciones.append(&cancelar);
     acciones.append(&estado);
     acciones.append(&abrir);
 
@@ -439,6 +457,7 @@ fn construir(app: &gtk::Application) {
         .build();
     contenido.append(&formulario);
     contenido.append(&acciones);
+    contenido.append(&avance);
     contenido.append(&registro_caja);
     let desplazable = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&contenido).build();
     ventana.set_child(Some(&desplazable));
@@ -462,12 +481,14 @@ fn construir(app: &gtk::Application) {
         rpm,
         caratula,
         crear,
-        girando,
+        cancelar,
+        avance,
         estado,
         abrir,
         registro,
         registro_caja,
         ocupado: Cell::new(false),
+        en_marcha: RefCell::new(None),
     });
 
     // ── Comportamiento ──
@@ -491,6 +512,15 @@ fn construir(app: &gtk::Application) {
     {
         let ui = ui.clone();
         ui.crear.clone().connect_clicked(move |_| empezar(&ui));
+    }
+    // Intro en cualquier campo de texto equivale a pulsar Crear.
+    for entrada in [&ui.cancion, &ui.titulo, &ui.artista, &ui.carpeta, &ui.caratula] {
+        let ui = ui.clone();
+        entrada.connect_activate(move |_| empezar(&ui));
+    }
+    {
+        let ui = ui.clone();
+        ui.cancelar.clone().connect_clicked(move |_| drop(ui.en_marcha.borrow_mut().take()));
     }
     {
         let ui = ui.clone();

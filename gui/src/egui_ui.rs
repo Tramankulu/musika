@@ -3,7 +3,7 @@
 use eframe::egui;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,10 @@ struct App {
     trabajo: Option<Receiver<Aviso>>,
     inicio: Option<Instant>,
     resultado: Option<bool>,
+    /// Entrada del programa en marcha: al soltarla (o al cerrar la ventana), se cancela.
+    en_marcha: Option<ChildStdin>,
+    /// Tanto por uno hecho y tiempo que falta.
+    avance: Option<(f32, String)>,
     dialogo: Option<(Campo, Receiver<Option<String>>)>,
 }
 
@@ -72,6 +76,8 @@ impl Default for App {
             trabajo: None,
             inicio: None,
             resultado: None,
+            en_marcha: None,
+            avance: None,
             dialogo: None,
         }
     }
@@ -166,7 +172,7 @@ impl App {
     }
 
     fn argumentos(&self) -> Vec<String> {
-        let mut a = vec![self.cancion.trim().to_string()];
+        let mut a = vec!["--ventana".into(), self.cancion.trim().to_string()];
         let mut par = |opcion: &str, valor: String| {
             a.push(opcion.to_string());
             a.push(valor);
@@ -221,28 +227,29 @@ impl App {
     }
 
     fn empezar(&mut self, ctx: &egui::Context) {
-        let (tx, rx) = channel();
         self.registro.clear();
         self.resultado = None;
+        self.avance = None;
+        let mut orden = Command::new(programa());
+        orden.args(self.argumentos()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        sin_consola(&mut orden);
+        let mut hijo = match orden.spawn() {
+            Ok(h) => h,
+            Err(e) => {
+                self.registro.push(format!("No se pudo ejecutar musika: {e}"));
+                self.resultado = Some(false);
+                return;
+            }
+        };
+        self.en_marcha = hijo.stdin.take();
         self.inicio = Some(Instant::now());
+        let (tx, rx) = channel();
         self.trabajo = Some(rx);
-        let args = self.argumentos();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let enviar = |tx: &Sender<Aviso>, a: Aviso| {
                 let _ = tx.send(a);
                 ctx.request_repaint();
-            };
-            let mut orden = Command::new(programa());
-            orden.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            sin_consola(&mut orden);
-            let mut hijo = match orden.spawn() {
-                Ok(h) => h,
-                Err(e) => {
-                    enviar(&tx, Aviso::Linea(format!("No se pudo ejecutar musika: {e}")));
-                    enviar(&tx, Aviso::Fin(false));
-                    return;
-                }
             };
             // Los errores llegan por un hilo aparte para no bloquear la salida normal.
             let errores = hijo.stderr.take().map(|err| {
@@ -294,13 +301,22 @@ impl App {
             let mut fin = None;
             for aviso in rx.try_iter() {
                 match aviso {
-                    Aviso::Linea(l) => self.registro.push(l),
+                    // «PROGRESO <tanto por ciento> <tiempo que falta>»
+                    Aviso::Linea(l) => match l.strip_prefix("PROGRESO ").and_then(|p| p.split_once(' ')) {
+                        Some((pct, faltan)) => {
+                            self.avance = Some((pct.parse().unwrap_or(0.0) / 100.0, faltan.to_string()))
+                        }
+                        None => self.registro.push(l),
+                    },
                     Aviso::Fin(bien) => fin = Some(bien),
                 }
             }
             if let Some(bien) = fin {
                 self.trabajo = None;
                 self.resultado = Some(bien);
+                if self.en_marcha.take().is_none() && !bien {
+                    self.resultado = None; // cancelado: no es un fallo
+                }
             }
         }
         let respuesta = self.dialogo.as_ref().and_then(|(campo, rx)| rx.try_recv().ok().map(|r| (*campo, r)));
@@ -436,9 +452,17 @@ impl eframe::App for App {
                         self.empezar(ctx);
                     }
                     if ocupado {
-                        ui.spinner();
-                        let s = self.inicio.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                        ui.label(format!("Trabajando… {:02}:{:02}", s / 60, s % 60));
+                        if ui.add_enabled(self.en_marcha.is_some(), egui::Button::new("Cancelar")).clicked() {
+                            self.en_marcha = None;
+                        }
+                        if let Some((hecho, faltan)) = &self.avance {
+                            ui.add(egui::ProgressBar::new(*hecho).show_percentage().desired_width(200.0));
+                            ui.label(format!("faltan {faltan}"));
+                        } else {
+                            ui.spinner();
+                            let s = self.inicio.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                            ui.label(format!("Trabajando… {:02}:{:02}", s / 60, s % 60));
+                        }
                     } else if let Some(motivo) = falta {
                         ui.label(motivo);
                     } else if let Some(bien) = self.resultado {
@@ -474,7 +498,7 @@ impl eframe::App for App {
 pub fn ejecutar() -> Result<(), eframe::Error> {
     const ICONO: usize = 128;
     let icono = egui::IconData {
-        rgba: crate::imagen::dibujar_disco(ICONO, (0xD9, 0x48, 0x2B)),
+        rgba: crate::imagen::dibujar_disco(ICONO, (0xD9, 0x48, 0x2B), 1.0),
         width: ICONO as u32,
         height: ICONO as u32,
     };

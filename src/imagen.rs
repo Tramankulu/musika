@@ -123,45 +123,83 @@ fn reflejo(ang: f64) -> f64 {
     0.50 * lobulo(-0.75, 0.13) + 0.16 * lobulo(-0.75, 0.42) + 0.14 * lobulo(0.95, 0.10) + 0.05 * lobulo(0.95, 0.35)
 }
 
+/// Cuánto refleja la luz cada zona del disco (0..1). `r` normalizado 0..1.
+fn reflectancia(r: f64, radio_px: f64) -> f64 {
+    if r > 0.988 {
+        0.55 // canto
+    } else if r > 0.955 {
+        0.45 // borde liso de entrada
+    } else if r > R_ETIQUETA + 0.04 {
+        if es_separador(r) { 0.75 } else { 0.25 + 0.75 * surco(r, radio_px) }
+    } else if r > R_ETIQUETA {
+        0.6 // zona lisa junto a la etiqueta
+    } else {
+        0.12 // papel
+    }
+}
+
+/// Cada surco refleja un poco distinto, de ahí el brillo estriado.
+fn surco(r: f64, radio_px: f64) -> f64 {
+    azar((r * radio_px * 0.85).floor())
+}
+
+fn es_separador(r: f64) -> bool {
+    [0.53, 0.69, 0.84].iter().any(|&p| (r - p).abs() < 0.0035)
+}
+
 /// Color (r,g,b,alfa) del disco en un punto. `r` normalizado 0..1, `ang` en radianes.
-fn muestra_disco(r: f64, ang: f64, radio_px: f64, color: Rgb) -> [f64; 4] {
+/// `luz` es la parte del reflejo que va pintada en el propio disco.
+fn muestra_disco(r: f64, ang: f64, radio_px: f64, color: Rgb, luz: f64) -> [f64; 4] {
     if r > 1.0 || r < R_AGUJERO {
         return [0.0, 0.0, 0.0, 0.0];
     }
-    let brillo = reflejo(ang);
-    let gris = |v: f64| [v, v, v * 1.05 + 1.0, 255.0];
-
-    if r > 0.988 {
-        return gris(34.0 + 255.0 * brillo * 0.55); // canto
-    }
-    if r > 0.955 {
-        return gris(11.0 + 255.0 * brillo * 0.45); // borde liso de entrada
-    }
-    if r > R_ETIQUETA + 0.04 {
-        // Surcos: cada uno refleja un poco distinto, de ahí el brillo estriado.
-        let surco = azar((r * radio_px * 0.85).floor());
-        let separador = [0.53, 0.69, 0.84].iter().any(|&p| (r - p).abs() < 0.0035);
-        if separador {
-            return gris(6.0 + 255.0 * brillo * 0.75);
-        }
-        return gris(8.0 + 9.0 * surco + 255.0 * brillo * (0.25 + 0.75 * surco));
-    }
+    let brillo = 255.0 * reflejo(ang) * reflectancia(r, radio_px) * luz;
     if r > R_ETIQUETA {
-        return gris(9.0 + 255.0 * brillo * 0.6); // zona lisa junto a la etiqueta
+        let base = if r > 0.988 {
+            34.0
+        } else if r > 0.955 {
+            11.0
+        } else if r <= R_ETIQUETA + 0.04 {
+            9.0
+        } else if es_separador(r) {
+            6.0
+        } else {
+            8.0 + 9.0 * surco(r, radio_px)
+        };
+        let v = base + brillo;
+        return [v, v, v * 1.05 + 1.0, 255.0];
     }
     // Etiqueta de papel.
-    let mut luz = mezcla(1.08, 0.88, r / R_ETIQUETA) + brillo * 0.18;
+    let mut tono = mezcla(1.08, 0.88, r / R_ETIQUETA);
     if (r - R_ETIQUETA * 0.93).abs() < 0.0035 || (r - R_ETIQUETA * 0.22).abs() < 0.0025 {
-        luz *= 0.74;
+        tono *= 0.74;
     }
     if r < R_AGUJERO + 0.007 {
-        luz *= 0.6;
+        tono *= 0.6;
     }
-    [color.0 as f64 * luz, color.1 as f64 * luz, color.2 as f64 * luz, 255.0]
+    [color.0 as f64 * tono + brillo, color.1 as f64 * tono + brillo, color.2 as f64 * tono + brillo, 255.0]
+}
+
+/// La luz que se refleja en el disco, como capa blanca translúcida. Va aparte
+/// porque en un tocadiscos el disco gira y el reflejo se queda quieto.
+pub fn dibujar_reflejo(lado: usize) -> Vec<u8> {
+    let radio = lado as f64 / 2.0 - 1.0;
+    let centro = lado as f64 / 2.0;
+    let mut px = vec![255u8; lado * lado * 4];
+    for y in 0..lado {
+        for x in 0..lado {
+            let (dx, dy) = (x as f64 + 0.5 - centro, y as f64 + 0.5 - centro);
+            let r = (dx * dx + dy * dy).sqrt() / radio;
+            let a = if (R_AGUJERO..=1.0).contains(&r) { reflejo(dy.atan2(dx)) * reflectancia(r, radio) } else { 0.0 };
+            px[(y * lado + x) * 4 + 3] = (a * 255.0) as u8;
+        }
+    }
+    px
 }
 
 /// Dibuja un disco de vinilo en un lienzo cuadrado RGBA de `lado` píxeles.
-pub fn dibujar_disco(lado: usize, color: Rgb) -> Vec<u8> {
+/// `luz`: 1 con el reflejo pintado (icono); casi 0 si se superpone `dibujar_reflejo`.
+pub fn dibujar_disco(lado: usize, color: Rgb, luz: f64) -> Vec<u8> {
     const SS: usize = 3; // supermuestreo para suavizar bordes
     let radio = lado as f64 / 2.0 - 1.0;
     let centro = lado as f64 / 2.0;
@@ -174,7 +212,7 @@ pub fn dibujar_disco(lado: usize, color: Rgb) -> Vec<u8> {
                     let dx = x as f64 + (sx as f64 + 0.5) / SS as f64 - centro;
                     let dy = y as f64 + (sy as f64 + 0.5) / SS as f64 - centro;
                     let r = (dx * dx + dy * dy).sqrt() / radio;
-                    let m = muestra_disco(r, dy.atan2(dx), radio, color);
+                    let m = muestra_disco(r, dy.atan2(dx), radio, color, luz);
                     let a = m[3] / 255.0;
                     acc[0] += m[0] * a;
                     acc[1] += m[1] * a;
@@ -418,18 +456,6 @@ fn pintar_tocadiscos(rgba: &mut [f64; 4], p: (f64, f64), disco: (f64, f64, f64))
     pintar(rgba, gris(20.0), cob(d - 1.002 * r));
 }
 
-/// Máscara de franjas verticales para convertir la onda en barras.
-pub fn dibujar_barras(ancho: usize, alto: usize, barra: usize, paso: usize) -> Vec<u8> {
-    let mut px = vec![0u8; ancho * alto * 4];
-    for y in 0..alto {
-        for x in (0..ancho).filter(|x| x % paso < barra) {
-            let i = (y * ancho + x) * 4;
-            px[i..i + 4].fill(255);
-        }
-    }
-    px
-}
-
 /// Círculo relleno, para el tirador de la barra de progreso.
 pub fn dibujar_punto(lado: usize, color: [u8; 3]) -> Vec<u8> {
     let c = lado as f64 / 2.0;
@@ -486,16 +512,28 @@ fn cilindro(v: f64, oscuro: f64, claro: f64) -> [f64; 3] {
     [g, g, g + 3.0]
 }
 
-/// Brazo del tocadiscos: base, contrapeso, eje, tubo, portacápsulas con su
-/// asa y cápsula. Devuelve (x, y, ancho, alto, píxeles RGBA) del recorte que
-/// hay que superponer en el vídeo.
-pub fn dibujar_brazo(
-    lienzo: (usize, usize),
-    disco: (f64, f64, f64),
-    color: Rgb,
-) -> (usize, usize, usize, usize, Vec<u8>) {
+/// Posición del eje del brazo.
+fn eje_brazo(disco: (f64, f64, f64)) -> P {
+    (disco.0 + 1.13 * disco.2, disco.1 - 0.80 * disco.2)
+}
+
+/// Giro del brazo (radianes, en sentido horario) respecto a como se dibuja,
+/// con la aguja al principio y al final de los surcos.
+pub fn recorrido_brazo() -> (f64, f64) {
+    let (eje, largo) = (1.13f64.hypot(0.80), 0.53f64.hypot(1.16));
+    // Ángulo en el eje entre el centro del disco y una aguja a distancia `r` del centro.
+    let angulo = |r: f64| ((eje * eje + largo * largo - r * r) / (2.0 * eje * largo)).acos();
+    let dibujado = angulo(0.60f64.hypot(0.36));
+    (dibujado - angulo(0.94), dibujado - angulo(R_ETIQUETA + 0.07))
+}
+
+/// Brazo del tocadiscos en un cuadro RGBA centrado en su eje, para poder
+/// girarlo. Con `movil` dibuja lo que se mueve (contrapeso, tubo,
+/// portacápsulas y cápsula); sin él, la placa, el mando y el apoyo.
+/// Devuelve (x, y, lado, píxeles); x e y pueden ser negativos.
+pub fn dibujar_brazo(disco: (f64, f64, f64), color: Rgb, movil: bool) -> (i32, i32, usize, Vec<u8>) {
     let (cx, cy, r) = disco;
-    let pivote = (cx + 1.13 * r, cy - 0.80 * r);
+    let pivote = eje_brazo(disco);
     let aguja = (cx + 0.60 * r, cy + 0.36 * r);
     // El portacápsulas va acodado hacia el centro del disco, como en un brazo real.
     let cabezal = girar(unitario(pivote, aguja), 18.0);
@@ -521,16 +559,19 @@ pub fn dibujar_brazo(
         };
         let gris = |g: f64| [g, g, g + 3.0];
 
-        // Placa base.
-        let d = circulo(p, pivote, 0.165 * r);
-        let borde = ((d / (0.165 * r) + 0.10) / 0.10).clamp(0.0, 1.0);
-        pieza(d, gris(24.0 + 26.0 * borde));
-        // Mando del antideslizamiento y apoyo del brazo.
-        let d = circulo(p, mando, 0.036 * r);
-        pieza(d, gris(150.0 + 70.0 * d / (0.036 * r)));
-        let d = circulo(p, reposo, 0.040 * r);
-        pieza(d, gris(34.0 + 50.0 * ((d / (0.040 * r) + 0.25) / 0.25).clamp(0.0, 1.0)));
-        pieza(circulo(p, reposo, 0.016 * r), gris(12.0));
+        if !movil {
+            // Placa base.
+            let d = circulo(p, pivote, 0.165 * r);
+            let borde = ((d / (0.165 * r) + 0.10) / 0.10).clamp(0.0, 1.0);
+            pieza(d, gris(24.0 + 26.0 * borde));
+            // Mando del antideslizamiento y apoyo del brazo.
+            let d = circulo(p, mando, 0.036 * r);
+            pieza(d, gris(150.0 + 70.0 * d / (0.036 * r)));
+            let d = circulo(p, reposo, 0.040 * r);
+            pieza(d, gris(34.0 + 50.0 * ((d / (0.040 * r) + 0.25) / 0.25).clamp(0.0, 1.0)));
+            pieza(circulo(p, reposo, 0.016 * r), gris(12.0));
+            return (cerca, arriba);
+        }
 
         // Parte trasera del tubo, contrapeso y su anillo graduado.
         let (u, v) = local(p, pivote, (-tubo.0, -tubo.1));
@@ -583,19 +624,17 @@ pub fn dibujar_brazo(
         (cerca, arriba)
     };
 
-    // Recorte que contiene todo el brazo.
-    let x0 = (asa_a.0.min(frente.0) - 0.22 * r).max(0.0) as usize;
-    let y0 = (pivote.1 - 0.48 * r).max(0.0) as usize;
-    let x1 = ((pivote.0 + 0.48 * r).max(0.0) as usize).min(lienzo.0);
-    let y1 = ((frente.1.max(asa_b.1) + 0.22 * r).max(0.0) as usize).min(lienzo.1);
-    let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    let lado = (1.42 * r).ceil() as usize * 2;
+    let (x0, y0) = (pivote.0.round() as i32 - lado as i32 / 2, pivote.1.round() as i32 - lado as i32 / 2);
+    let (w, h) = (lado, lado);
 
     const SS: usize = 3;
     let caida = (0.030 * r, 0.050 * r);
     let mut px = vec![0u8; w * h * 4];
     for y in 0..h {
         for x in 0..w {
-            let p = ((x0 + x) as f64 + 0.5, (y0 + y) as f64 + 0.5);
+            let (fx, fy) = (x0 as f64 + x as f64, y0 as f64 + y as f64);
+            let p = (fx + 0.5, fy + 0.5);
             // Sombra difusa de todo el conjunto.
             let (d_sombra, _) = escena((p.0 - caida.0, p.1 - caida.1));
             let a_sombra = 0.50 * (1.0 - (d_sombra / (0.05 * r) + 0.35).clamp(0.0, 1.0)).powi(2);
@@ -605,8 +644,8 @@ pub fn dibujar_brazo(
                 for sy in 0..SS {
                     for sx in 0..SS {
                         let q = (
-                            (x0 + x) as f64 + (sx as f64 + 0.5) / SS as f64,
-                            (y0 + y) as f64 + (sy as f64 + 0.5) / SS as f64,
+                            fx + (sx as f64 + 0.5) / SS as f64,
+                            fy + (sy as f64 + 0.5) / SS as f64,
                         );
                         if let (_, Some(c)) = escena(q) {
                             cob += 1.0;
@@ -628,7 +667,23 @@ pub fn dibujar_brazo(
             }
         }
     }
-    (x0, y0, w, h, px)
+    (x0, y0, lado, px)
+}
+
+/// Pinta una capa cuadrada RGBA sobre un lienzo RGBA de `ancho` píxeles.
+pub fn superponer(lienzo: &mut [u8], ancho: usize, (x0, y0, lado, capa): &(i32, i32, usize, Vec<u8>)) {
+    let alto = lienzo.len() / 4 / ancho;
+    for (i, c) in capa.chunks(4).enumerate().filter(|(_, c)| c[3] > 0) {
+        let (x, y) = (x0 + (i % lado) as i32, y0 + (i / lado) as i32);
+        if (0..ancho as i32).contains(&x) && (0..alto as i32).contains(&y) {
+            let p = (y as usize * ancho + x as usize) * 4;
+            let mut base = [0, 1, 2, 3].map(|k| lienzo[p + k] as f64);
+            pintar(&mut base, [c[0] as f64, c[1] as f64, c[2] as f64], c[3] as f64 / 255.0);
+            for k in 0..4 {
+                lienzo[p + k] = base[k].clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
 }
 
 /// Piezas del diseño «ondas»: anillos de onda de colores alrededor del disco.
@@ -705,4 +760,19 @@ pub fn dibujar_velo_ondas(ancho: usize, alto: usize, disco: (f64, f64, f64), tex
         }
     }
     px
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn la_aguja_recorre_los_surcos_hacia_dentro() {
+        let (inicio, fin) = recorrido_brazo();
+        for (giro, radio) in [(inicio, 0.94), (fin, R_ETIQUETA + 0.07)] {
+            // Aguja respecto al eje, girada en sentido horario (y hacia abajo).
+            let a = girar((-0.53, 1.16), giro.to_degrees());
+            assert!(((1.13 + a.0).hypot(-0.80 + a.1) - radio).abs() < 1e-6);
+        }
+    }
 }

@@ -24,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release
       - run: cargo build --release
       - name: Librerías para compilar la ventana (Ubuntu)
         if: runner.os == 'Linux'
@@ -43,7 +44,7 @@ jobs:
       - name: Probar que la ventana arranca (Ubuntu)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get install -y xvfb imagemagick
+          sudo apt-get install -y xvfb imagemagick xdotool
           sudo apt-get install -y ./musika_*.deb
           export GSK_RENDERER=cairo
           Xvfb :99 -screen 0 1280x900x24 &
@@ -59,16 +60,48 @@ jobs:
           echo "Colores distintos en la captura: $colores"
           test "$colores" -gt 50
           # La captura, reducida, también va al registro para poder revisarla.
-          echo "CAPTURA-INICIO"
+          echo "CAPTURA-INICIO inicio"
           convert captura-ventana.png -crop 700x860+0+0 -resize 70% -quality 55 jpg:- | base64 -w0
           echo
           echo "CAPTURA-FIN"
+          # Usa la ventana de verdad: escribe la ruta de la canción (el cursor
+          # empieza en ese campo), pulsa Intro y espera a que aparezca el vídeo.
+          mkdir -p /tmp/v
+          ffmpeg -v error -y -f lavfi -i "sine=f=220:d=5" -ac 2 -ar 44100 /tmp/v/prueba.wav
+          ffmpeg -v error -y -f lavfi -i "sine=f=220:d=600" -ac 2 -ar 44100 /tmp/v/larga.wav
+          foto() { import -window root "$1.png"; echo "CAPTURA-INICIO $1"; convert "$1.png" -crop 700x900+0+0 -resize 70% -quality 55 jpg:- | base64 -w0; echo; echo "CAPTURA-FIN"; }
+          xdotool mousemove 300 42 click --repeat 3 1
+          xdotool type --delay 40 /tmp/v/prueba.wav
+          xdotool key Return
+          for i in $(seq 120); do [ -f /tmp/v/prueba.mp4 ] && break; sleep 1; done
+          sleep 1; foto hecho
+          ls -la /tmp/v
+          test -f /tmp/v/prueba.mp4
+          # Cerrar la ventana a medias tiene que detener el trabajo y no dejar restos.
+          xdotool mousemove 300 42 click --repeat 3 1
+          xdotool type --delay 40 /tmp/v/larga.wav
+          xdotool key Return
+          sleep 25; foto creando
+          pgrep -a ffmpeg | cut -c1-80
           kill $pid
+          sleep 3
+          ! pgrep ffmpeg
+          ls -A /tmp/v
+          test -z "$(ls -A /tmp/v | grep -E 'larga.mp4|^\.musika')"
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with:
           name: captura-ventana
           path: captura-ventana.png
+      - name: Probar de principio a fin (Ubuntu)
+        if: runner.os == 'Linux'
+        run: bash empaquetado/probar.sh /usr/bin/musika
+      - name: Probar de principio a fin (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          choco install ffmpeg -y --no-progress > /dev/null
+          bash empaquetado/probar.sh target/release/musika.exe
       - name: Empaquetar (Windows)
         if: runner.os == 'Windows'
         run: Compress-Archive -Path target/release/musika.exe, gui/target/release/musika-gui.exe -DestinationPath ${{ matrix.name }}.zip

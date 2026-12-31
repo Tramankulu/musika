@@ -21,7 +21,7 @@ Hace falta [FFmpeg](https://ffmpeg.org) (musika lo usa para el audio y el vídeo
 En Ubuntu (22.04 o posterior), el `.deb` se instala así y trae FFmpeg como dependencia:
 
 ```
-sudo apt install ./musika_0.9.0_amd64.deb
+sudo apt install ./musika_0.10.0_amd64.deb
 ```
 
 **Compilar a mano** (con [Rust](https://rustup.rs) instalado):
@@ -86,7 +86,7 @@ En la ventana el ajuste es siempre el de Spotify (−14 LUFS, pico −1 dBTP), q
 
 Mide la canción según el estándar ITU-R BS.1770 (sonoridad integrada en LUFS y pico real en dBTP) y le aplica **una ganancia fija**: sube o baja toda la canción por igual, sin tocar la mezcla ni la dinámica, hasta el nivel de la plataforma.
 
-Si para llegar a ese nivel hubiera que superar el pico máximo, se queda en el punto más alto que el pico permite. Es lo mismo que hace Spotify al reproducir: sube las canciones flojas solo hasta donde deja el pico, dejando 1 dB de margen. Con `--forzar-nivel` se llega siempre al nivel, a cambio de comprimir los picos (filtro `loudnorm` de FFmpeg en dos pasadas).
+Si para llegar a ese nivel hubiera que superar el pico máximo, se queda en el punto más alto que el pico permite. Es lo mismo que hace Spotify al reproducir: sube las canciones flojas solo hasta donde deja el pico, dejando 1 dB de margen. Con `--forzar-nivel` se llega siempre al nivel, a cambio de rebajar los picos que lo impiden con un limitador que trabaja a 192 kHz, para respetar también el pico real.
 
 WAV y FLAC salen a 24 bits y con la frecuencia de muestreo del original.
 
@@ -128,8 +128,8 @@ Tiene mucho detalle en movimiento, así que tarda más en generarse que el del t
 
 Un tocadiscos visto desde arriba, con un panel de reproductor al lado:
 
-- **El tocadiscos:** un chasis de aluminio cepillado con su plato de corona punteada, botones y control de velocidad. El vinilo gira despacio (8 vueltas por minuto; se cambia con `--rpm`, un tocadiscos real va a 33,3) bajo un brazo con contrapeso, portacápsulas y cápsula. Con `--fondo liso` se quita el chasis y queda solo el disco sobre el fondo.
-- **El panel:** una tarjeta translúcida con el título, el artista, un visualizador de barras que sigue la música y la barra de progreso con el tiempo.
+- **El tocadiscos:** un chasis de aluminio cepillado con su plato de corona punteada, botones y control de velocidad. El vinilo gira despacio (8 vueltas por minuto; se cambia con `--rpm`, un tocadiscos real va a 33,3) mientras el reflejo de la luz se queda quieto, y la aguja recorre los surcos de fuera adentro a lo largo de la canción. Con `--fondo liso` se quita el chasis y queda solo el disco sobre el fondo.
+- **El panel:** una tarjeta translúcida con el título, el artista, un visualizador de barras con el espectro de la canción (graves a la izquierda, agudos a la derecha) y la barra de progreso con el tiempo.
 - **Con `--caratula`**, la imagen va en la etiqueta central del disco y, desenfocada, de fondo (en el diseño `ondas`, solo en la etiqueta).
 - **Sin carátula**, la etiqueta lleva el título y el fondo es un gris oscuro de estudio con un toque del color elegido con `--color`.
 

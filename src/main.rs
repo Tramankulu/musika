@@ -4,11 +4,14 @@
 //! No tiene dependencias de Rust: todo el trabajo de audio y vídeo lo hace
 //! FFmpeg, que debe estar instalado (o junto al ejecutable).
 
+mod espectro;
 mod imagen;
 
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Instant;
 
 type Res<T> = Result<T, String>;
 
@@ -176,9 +179,18 @@ fn parsear_args(args: &[String]) -> Res<Option<Opciones>> {
             // Oculta: escribe el icono de la aplicación (lo usa el empaquetado).
             "--icono" => {
                 let archivo = PathBuf::from(valor()?);
-                imagen::escribir_png(&archivo, 256, 256, &imagen::dibujar_disco(256, (0xD9, 0x48, 0x2B)))
+                imagen::escribir_png(&archivo, 256, 256, &imagen::dibujar_disco(256, (0xD9, 0x48, 0x2B), 1.0))
                     .map_err(|e| format!("No se pudo escribir {}: {e}", archivo.display()))?;
                 return Ok(None);
+            }
+            // Oculta: la usa la ventana. Avisa del avance con líneas «PROGRESO» y
+            // cancela el trabajo cuando se cierra la entrada estándar.
+            "--ventana" => {
+                VENTANA.store(true, Relaxed);
+                std::thread::spawn(|| {
+                    let _ = io::stdin().read_to_end(&mut Vec::new());
+                    CANCELADO.store(true, Relaxed);
+                });
             }
             "-l" | "--listar" => {
                 listar_plataformas();
@@ -318,22 +330,79 @@ fn localizar_ffmpeg() -> Res<Ff> {
     Ok(Ff { ffmpeg, ffprobe: buscar_programa("ffprobe") })
 }
 
-/// Ejecuta FFmpeg y devuelve lo que escribe por stderr.
-fn ffmpeg(ff: &Ff, dir: &Path, args: &[String]) -> Res<String> {
-    let r = Command::new(&ff.ffmpeg)
+static VENTANA: AtomicBool = AtomicBool::new(false);
+static CANCELADO: AtomicBool = AtomicBool::new(false);
+
+/// Enseña el avance: a la ventana, en una línea aparte; en un terminal, sobre la misma línea.
+fn mostrar_avance(hecho: f64, inicio: Instant) {
+    let hecho = hecho.clamp(0.001, 1.0);
+    let faltan = mm_ss(inicio.elapsed().as_secs_f64() * (1.0 - hecho) / hecho);
+    let pct = (hecho * 100.0) as u32;
+    if VENTANA.load(Relaxed) {
+        println!("PROGRESO {pct} {faltan}");
+    } else if io::stdout().is_terminal() {
+        print!("\r  {pct:3} %  ·  faltan {faltan}   ");
+        let _ = io::stdout().flush();
+    }
+}
+
+/// Ejecuta FFmpeg y devuelve lo que escribe por stderr. Con `duracion` va
+/// mostrando el avance.
+fn ffmpeg(ff: &Ff, dir: &Path, args: &[String], duracion: Option<f64>) -> Res<String> {
+    let mut hijo = Command::new(&ff.ffmpeg)
         .current_dir(dir)
-        .args(["-hide_banner", "-nostdin", "-y"])
+        .args(["-hide_banner", "-nostdin", "-nostats", "-y", "-progress", "pipe:1"])
         .args(args)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("No se pudo ejecutar FFmpeg: {e}"))?;
-    let err = String::from_utf8_lossy(&r.stderr).into_owned();
-    if !r.status.success() {
-        let cola: Vec<&str> = err.lines().rev().take(8).collect();
-        let cola: Vec<&str> = cola.into_iter().rev().collect();
-        return Err(format!("FFmpeg ha fallado:\n{}", cola.join("\n")));
+    let mut stderr = hijo.stderr.take().expect("stderr es una tubería");
+    let errores = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = stderr.read_to_end(&mut b);
+        String::from_utf8_lossy(&b).into_owned()
+    });
+    let inicio = Instant::now();
+    // FFmpeg informa cada medio segundo; ahí se mira también si hay que parar.
+    for linea in BufReader::new(hijo.stdout.take().expect("stdout es una tubería")).lines().map_while(Result::ok) {
+        if CANCELADO.load(Relaxed) {
+            let _ = hijo.kill();
+        }
+        let us = linea.strip_prefix("out_time_us=").and_then(|v| v.parse::<f64>().ok());
+        if let (Some(us), Some(total)) = (us, duracion) {
+            mostrar_avance(us / 1e6 / total, inicio);
+        }
+    }
+    if duracion.is_some() && !VENTANA.load(Relaxed) && io::stdout().is_terminal() {
+        print!("\r{:40}\r", "");
+    }
+    let estado = hijo.wait().map_err(|e| format!("No se pudo ejecutar FFmpeg: {e}"))?;
+    let err = errores.join().unwrap_or_default();
+    if CANCELADO.load(Relaxed) {
+        return Err("Cancelado.".into());
+    }
+    if !estado.success() {
+        let lineas: Vec<&str> = err.lines().collect();
+        return Err(format!("FFmpeg ha fallado:\n{}", lineas[lineas.len().saturating_sub(8)..].join("\n")));
     }
     Ok(err)
+}
+
+/// Como `ffmpeg`, pero escribe `destino`. Trabaja sobre un archivo provisional
+/// para que un fallo o una cancelación no dejen nada a medias ni pisen lo que hubiera.
+fn ffmpeg_a(ff: &Ff, dir: &Path, mut args: Vec<String>, destino: &Path, duracion: Option<f64>) -> Res<()> {
+    let ext = destino.extension().unwrap_or_default().to_string_lossy();
+    let provisional = destino.with_file_name(format!(".musika_{}.{ext}", std::process::id()));
+    args.push(ruta(&provisional));
+    let r = ffmpeg(ff, dir, &args, duracion).and_then(|_| {
+        std::fs::rename(&provisional, destino).map_err(|e| format!("No se pudo escribir {}: {e}", destino.display()))
+    });
+    if r.is_err() {
+        let _ = std::fs::remove_file(&provisional);
+    }
+    r
 }
 
 #[derive(Default)]
@@ -381,8 +450,6 @@ struct Medida {
     i: f64,
     tp: f64,
     lra: f64,
-    umbral: f64,
-    offset: f64,
 }
 
 /// Extrae un valor del bloque JSON que imprime el filtro loudnorm.
@@ -404,18 +471,18 @@ fn campo_num(texto: &str, clave: &str) -> Res<f64> {
     Ok(n)
 }
 
-/// Mide la sonoridad, el pico real y el rango dinámico de la canción.
-fn medir(ff: &Ff, tmp: &Path, entrada: &Path, lufs: f64, pico: f64) -> Res<Medida> {
-    let filtro = format!("loudnorm=I={lufs}:TP={pico}:LRA=11:print_format=json");
+/// Mide la sonoridad, el pico real y el rango dinámico de la canción, después
+/// de pasarla por `filtro` si se indica.
+fn medir(ff: &Ff, tmp: &Path, entrada: &Path, filtro: Option<&str>) -> Res<Medida> {
+    let previo = filtro.map(|f| format!("{f},")).unwrap_or_default();
     let mut args = vec!["-i".to_string(), ruta(entrada)];
-    args.extend(["-map", "0:a:0", "-af", &filtro, "-f", "null", "-"].map(String::from));
-    let salida = ffmpeg(ff, tmp, &args)?;
+    let medidor = format!("{previo}loudnorm=print_format=json");
+    args.extend(["-map", "0:a:0", "-af", &medidor, "-f", "null", "-"].map(String::from));
+    let salida = ffmpeg(ff, tmp, &args, None)?;
     Ok(Medida {
         i: campo_num(&salida, "input_i")?,
         tp: campo_num(&salida, "input_tp")?,
         lra: campo_num(&salida, "input_lra")?,
-        umbral: campo_num(&salida, "input_thresh")?,
-        offset: campo_num(&salida, "target_offset")?,
     })
 }
 
@@ -425,8 +492,8 @@ enum Modo {
     Fija,
     /// Ganancia fija que se queda corta para no superar el pico máximo.
     Limitada,
-    /// Ganancia variable (compresión) para llegar al nivel a toda costa.
-    Dinamica,
+    /// Ganancia fija más un limitador de picos, para llegar al nivel a toda costa.
+    Limitador,
     /// Sin tocar el volumen.
     SinAjuste,
 }
@@ -456,75 +523,62 @@ struct Destino<'a> {
     etiquetas: &'a [(&'a str, &'a str)],
 }
 
-/// Ajusta la canción al objetivo y la escribe.
+/// Ajusta la canción al objetivo y la escribe; sin objetivo no toca el volumen.
 ///
 /// Lo normal es una ganancia fija: sube o baja todo por igual, sin tocar la
 /// dinámica, hasta el nivel de la plataforma o hasta donde deje el pico
 /// máximo (es lo mismo que hacen las plataformas al reproducir). Solo con
-/// `forzar` se recurre a la ganancia variable de loudnorm.
+/// `forzar` se añade un limitador que recorta los picos que estorban.
 fn ajustar(ff: &Ff, tmp: &Path, entrada: &Path, ob: Option<&Objetivo>, m: &Medida, d: &Destino, forzar: bool) -> Res<Resultado> {
-    // Sin objetivo no se toca el volumen: solo se cambia de formato si hace falta.
-    let Some(ob) = ob else {
-        let mut args = vec!["-i".to_string(), ruta(entrada)];
-        args.extend(["-map", "0:a:0", "-vn", "-map_metadata", "0"].map(String::from));
-        if let Some(f) = d.frecuencia {
-            args.extend(["-ar".to_string(), f.to_string()]);
+    let (filtro, r) = match ob {
+        None => (None, Resultado { lufs: m.i, pico: m.tp, ganancia: None, modo: Modo::SinAjuste }),
+        Some(ob) if forzar && ob.lufs - m.i > ob.pico - m.tp => {
+            let (filtro, r) = limitar(ff, tmp, entrada, ob, m, d.frecuencia.unwrap_or(48000))?;
+            (Some(filtro), r)
         }
-        for (k, v) in d.etiquetas {
-            args.extend(["-metadata".to_string(), format!("{k}={v}")]);
+        Some(ob) => {
+            let (necesaria, maxima) = (ob.lufs - m.i, ob.pico - m.tp);
+            let g = necesaria.min(maxima);
+            let modo = if necesaria <= maxima { Modo::Fija } else { Modo::Limitada };
+            (Some(format!("volume={g:.2}dB")), Resultado { lufs: m.i + g, pico: m.tp + g, ganancia: Some(g), modo })
         }
-        args.extend(codec_audio(d.formato)?.into_iter().map(String::from));
-        args.push(ruta(d.archivo));
-        ffmpeg(ff, tmp, &args)?;
-        return Ok(Resultado { lufs: m.i, pico: m.tp, ganancia: None, modo: Modo::SinAjuste });
     };
-    let necesaria = ob.lufs - m.i;
-    let maxima = ob.pico - m.tp;
-    let dinamica = forzar && necesaria > maxima;
-
-    let (filtro, medida_dinamica);
-    if dinamica {
-        medida_dinamica = medir(ff, tmp, entrada, ob.lufs, ob.pico)?;
-        let m = &medida_dinamica;
-        filtro = format!(
-            "loudnorm=I={}:TP={}:LRA={}:measured_I={}:measured_TP={}:measured_LRA={}:\
-             measured_thresh={}:offset={}:linear=true:print_format=json",
-            ob.lufs, ob.pico, m.lra.clamp(11.0, 50.0), m.i, m.tp, m.lra, m.umbral, m.offset
-        );
-    } else {
-        filtro = format!("volume={:.2}dB", necesaria.min(maxima));
-    }
-
     let mut args = vec!["-i".to_string(), ruta(entrada)];
-    args.extend(["-map", "0:a:0", "-vn", "-map_metadata", "0", "-af", &filtro].map(String::from));
-    match d.frecuencia {
-        Some(f) => args.extend(["-ar".to_string(), f.to_string()]),
-        // loudnorm trabaja internamente a 192 kHz: hay que volver a una frecuencia normal.
-        None if dinamica => args.extend(["-ar", "48000"].map(String::from)),
-        None => {}
+    args.extend(["-map", "0:a:0", "-vn", "-map_metadata", "0"].map(String::from));
+    if let Some(f) = filtro {
+        args.extend(["-af".to_string(), f]);
+    }
+    if let Some(f) = d.frecuencia {
+        args.extend(["-ar".to_string(), f.to_string()]);
     }
     for (k, v) in d.etiquetas {
         args.extend(["-metadata".to_string(), format!("{k}={v}")]);
     }
     args.extend(codec_audio(d.formato)?.into_iter().map(String::from));
-    args.push(ruta(d.archivo));
-    let salida = ffmpeg(ff, tmp, &args)?;
+    ffmpeg_a(ff, tmp, args, d.archivo, None)?;
+    Ok(r)
+}
 
-    if dinamica {
-        return Ok(Resultado {
-            lufs: campo_num(&salida, "output_i")?,
-            pico: campo_num(&salida, "output_tp")?,
-            ganancia: None,
-            modo: Modo::Dinamica,
-        });
+/// Busca la ganancia que, pasando por el limitador, deja la canción en el
+/// nivel pedido. Limita a 192 kHz para controlar el pico real, no solo el de
+/// las muestras.
+fn limitar(ff: &Ff, tmp: &Path, entrada: &Path, ob: &Objetivo, m: &Medida, frecuencia: u32) -> Res<(String, Resultado)> {
+    // 0,2 dB de margen por lo que sube el pico al volver a la frecuencia original.
+    let techo = 10f64.powf((ob.pico - 0.2) / 20.0);
+    let mut g = ob.lufs - m.i;
+    let mut vuelta = 0;
+    loop {
+        let filtro = format!(
+            "aresample=192000,volume={g:.2}dB,alimiter=limit={techo:.4}:attack=5:release=60:level=disabled,aresample={frecuencia}"
+        );
+        let r = medir(ff, tmp, entrada, Some(&filtro))?;
+        let falta = ob.lufs - r.i;
+        vuelta += 1;
+        if falta.abs() < 0.1 || vuelta == 4 {
+            return Ok((filtro, Resultado { lufs: r.i, pico: r.tp, ganancia: Some(g), modo: Modo::Limitador }));
+        }
+        g += falta;
     }
-    let g = necesaria.min(maxima);
-    Ok(Resultado {
-        lufs: m.i + g,
-        pico: m.tp + g,
-        ganancia: Some(g),
-        modo: if necesaria <= maxima { Modo::Fija } else { Modo::Limitada },
-    })
 }
 
 // ───────────────────────── Vídeo ─────────────────────────
@@ -658,18 +712,21 @@ fn crear_video(ff: &Ff, tmp: &Path, o: &Opciones, v: &Video) -> Res<()> {
 
     // Imágenes base. Cada diseño prepara las suyas y deja el fondo compuesto en [b3].
     let centro = (d.disco_x as f64 + lado as f64 / 2.0, d.disco_y as f64 + lado as f64 / 2.0, lado as f64 / 2.0);
-    png("disco.png", lado, lado, &imagen::dibujar_disco(lado, o.color))?;
+    png("disco.png", lado, lado, &imagen::dibujar_disco(lado, o.color, 0.12))?;
+    png("reflejo.png", lado, lado, &imagen::dibujar_reflejo(lado))?;
     let (cx, cw) = d.contenido;
     const PUNTO: usize = 18;
     png("punto.png", PUNTO, PUNTO, &imagen::dibujar_punto(PUNTO, acento))?;
-    // Entradas de FFmpeg además del audio (0) y el disco (1); se numeran al añadirlas.
-    let mut imagenes: Vec<(&str, bool)> = Vec::new(); // (archivo, se repite en bucle)
-    let mut entrada = |archivo: &'static str, bucle: bool| {
-        imagenes.push((archivo, bucle));
-        imagenes.len() + 1
+    // Entradas de FFmpeg además del audio (0); se numeran al añadirlas. Las
+    // fijas se leen una sola vez y se repiten en memoria, como [imN].
+    let mut imagenes: Vec<(&str, bool)> = Vec::new(); // (archivo, es una imagen fija)
+    let mut entrada = |archivo: &'static str, fija: bool| {
+        imagenes.push((archivo, fija));
+        imagenes.len()
     };
+    let (dis, luz) = (entrada("DISCO", true), entrada("reflejo.png", true));
     let giro = o.rpm * std::f64::consts::TAU / 60.0;
-    let rotar = format!("rotate=a={giro:.5}*t:c=black@0:ow=iw:oh=ih[disco]");
+    let girar_disco = format!("[im{dis}]{{filtro_disco}},rotate=a={giro:.5}*t:c=black@0:ow=iw:oh=ih[disco]");
     let mut usa_fondo_png = false;
     let escena = if con_ondas {
         // Ondas: tres franjas de onda (graves, medios, agudos) enrolladas en
@@ -684,11 +741,17 @@ fn crear_video(ff: &Ff, tmp: &Path, o: &Opciones, v: &Video) -> Res<()> {
         };
         pgm("mapa_x.pgm", &ondas.mapa_x)?;
         pgm("mapa_y.pgm", &ondas.mapa_y)?;
-        png("colores.png", d.ancho, d.alto, &ondas.colores)?;
+        // El velo (viñeta y zona de textos) se aplica ya a los colores: una capa menos por fotograma.
+        let mut colores = ondas.colores;
         let velo = imagen::dibujar_velo_ondas(d.ancho, d.alto, centro, d.titulo_y as f64);
-        png("velo.png", d.ancho, d.alto, &velo)?;
+        for (c, v) in colores.chunks_mut(4).zip(velo.chunks(4)) {
+            for k in 0..3 {
+                c[k] = (c[k] as u32 * (255 - v[3] as u32) / 255) as u8;
+            }
+        }
+        png("colores.png", d.ancho, d.alto, &colores)?;
         let (mx, my) = (entrada("mapa_x.pgm", false), entrada("mapa_y.pgm", false));
-        let (col, vel) = (entrada("colores.png", true), entrada("velo.png", true));
+        let col = entrada("colores.png", true);
         let onda = format!("showwaves=s={TIRA}x{banda}:mode=p2p:draw=full:rate=30:colors=white");
         format!(
             "[0:a]aformat=channel_layouts=mono,asplit=3[g1][g2][g3];\
@@ -697,40 +760,61 @@ fn crear_video(ff: &Ff, tmp: &Path, o: &Opciones, v: &Video) -> Res<()> {
              [g3]highpass=f=2000,lowpass=f=9000,volume=4,{onda}[o3];\
              [o1][o2][o3]vstack=3,format=gbrp[tira];\
              [tira][{mx}:v][{my}:v]remap,format=gbrp[anillos];\
-             [{col}:v]format=gbrp[tinte];\
+             [im{col}]format=gbrp[tinte];\
              [anillos][tinte]blend=all_mode=multiply:shortest=1,lagfun=decay=0.88,split[nitido][difuso];\
-             [difuso]scale=iw/4:ih/4:flags=bilinear,gblur=sigma=3.5,scale={}:{}:flags=bilinear[halo];[nitido][halo]blend=all_mode=addition[luces];\
-             [luces][{vel}:v]overlay=format=auto[b1];\
-             [1:v]{{filtro_disco}},{rotar};\
-             [b1][disco]overlay={}:{}:format=auto[b3];",
-            d.ancho, d.alto, d.disco_x, d.disco_y
+             [difuso]scale=iw/4:ih/4:flags=bilinear,gblur=sigma=3.5,scale={}:{}:flags=bilinear[halo];[nitido][halo]blend=all_mode=addition[b1];\
+             {girar_disco};\
+             [b1][disco]overlay={dx}:{dy}:format=auto[b2];\
+             [b2][im{luz}]overlay={dx}:{dy}:format=auto[b3];",
+            d.ancho, d.alto, dx = d.disco_x, dy = d.disco_y
         )
     } else {
         // Tocadiscos: fondo con chasis y panel, brazo y visualizador de barras.
         let panel = (d.panel.0 as f64, d.panel.1 as f64, d.panel.2 as f64, d.panel.3 as f64);
         let chasis = o.fondo == "tocadiscos";
-        let fondo = imagen::dibujar_fondo(d.ancho, d.alto, o.color, centro, caratula.is_some(), panel, chasis);
+        let mut fondo = imagen::dibujar_fondo(d.ancho, d.alto, o.color, centro, caratula.is_some(), panel, chasis);
+        imagen::superponer(&mut fondo, d.ancho, &imagen::dibujar_brazo(centro, o.color, false));
         png("fondo.png", d.ancho, d.alto, &fondo)?;
         usa_fondo_png = true;
-        let (bx, by, bw, bh, brazo) = imagen::dibujar_brazo((d.ancho, d.alto), centro, o.color);
-        png("brazo.png", bw, bh, &brazo)?;
+        let (bx, by, bl, brazo) = imagen::dibujar_brazo(centro, o.color, true);
+        png("brazo.png", bl, bl, &brazo)?;
+        // La aguja avanza por los surcos a lo largo de la canción. Se mueve tan
+        // despacio que basta con recolocarla 6 veces por segundo.
+        let (ai, af) = imagen::recorrido_brazo();
+        let avance = v.duracion.map_or("0".to_string(), |t| format!("{ai:.5}+{:.5}*min(t/{t:.3}\\,1)", af - ai));
+
+        // Del cuadro girado solo se usa la zona por la que pasa el brazo: mezclar menos es más rápido.
+        let k = |f: f64| (f * centro.2) as i32;
+        let (rx, ry, rw, rh) = (bl as i32 / 2 - k(1.0), bl as i32 / 2 - k(0.5), k(1.45), k(1.9));
+
+        // Visualizador: el espectro de la canción, con dos columnas por barra
+        // (barra y hueco) que se amplían sin suavizar.
         let (oy, oh) = d.ondas;
-        const PASO: usize = 12; // cada barra del visualizador: 6 px de barra y 6 de hueco
+        const PASO: usize = 12; // 6 px de barra y 6 de hueco
         let barras = cw / PASO;
         let ancho_barras = barras * PASO;
-        png("barras.png", ancho_barras, oh, &imagen::dibujar_barras(ancho_barras, oh, PASO / 2, PASO))?;
-        let (fon, bra, bar) = (entrada("FONDO", true), entrada("brazo.png", true), entrada("barras.png", true));
-        // Visualizador: la onda a baja resolución (una columna por barra),
-        // ampliada sin suavizar y recortada con la máscara de franjas.
+        let mut args = vec!["-i".to_string(), ruta(v.audio)];
+        args.extend(["-ac", "1", "-ar", &espectro::FRECUENCIA.to_string(), "-f", "f32le", "mono.pcm"].map(String::from));
+        ffmpeg(ff, tmp, &args, None)?;
+        let mono = std::fs::read(tmp.join("mono.pcm")).map_err(|e| format!("No se pudo leer un archivo temporal: {e}"))?;
+        let mono: Vec<f32> = mono.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        // shortcut: unos 23 MB temporales por minuto; si molesta con sesiones de horas, pasarlo por una tubería.
+        escribir("barras.gray", &espectro::dibujar(&espectro::niveles(&mono, barras), oh))?;
+        let (fon, bra, bar) = (entrada("FONDO", true), entrada("brazo.png", true), entrada("barras.gray", false));
         format!(
-            "[1:v]{{filtro_disco}},{rotar};\
-             [{fon}:v][disco]overlay={}:{}:format=auto[b1];\
-             [b1][{bra}:v]overlay={bx}:{by}:format=auto[b2];\
-             [0:a]aformat=channel_layouts=mono,showwaves=s={barras}x{oh}:mode=cline:draw=full:scale=sqrt:rate=30:colors=white,\
-             format=rgba,scale={ancho_barras}:{oh}:flags=neighbor[onda];\
-             [onda][{bar}:v]blend=all_mode=multiply,format=rgba,lutrgb=r={}:g={}:b={},colorchannelmixer=aa=0.9[ondas];\
-             [b2][ondas]overlay={cx}:{oy}:format=auto[b3];",
-            d.disco_x, d.disco_y, acento[0], acento[1], acento[2]
+            "{girar_disco};\
+             [im{fon}][disco]overlay={dx}:{dy}:format=auto[b1];\
+             [b1][im{luz}]overlay={dx}:{dy}:format=auto[b1b];\
+             [im{bra}]fps=6,rotate=a={avance}:c=black@0:ow=iw:oh=ih,crop={rw}:{rh}:{rx}:{ry}[brazo];\
+             [b1b][brazo]overlay={}:{}:format=auto[b2];\
+             [{bar}:v]scale={ancho_barras}:{oh}:flags=neighbor[alfa];\
+             color=c={acento_hex}:s={ancho_barras}x{oh}:r=30,format=rgba[tinta];\
+             [tinta][alfa]alphamerge[barras];\
+             [b2][barras]overlay={cx}:{oy}:format=auto[b3];",
+            bx + rx,
+            by + ry,
+            dx = d.disco_x,
+            dy = d.disco_y
         )
     };
     let punto = entrada("punto.png", true);
@@ -769,7 +853,7 @@ fn crear_video(ff: &Ff, tmp: &Path, o: &Opciones, v: &Video) -> Res<()> {
         );
         let mut args: Vec<String> = ["-i", "disco.png", "-i", caratula].map(String::from).to_vec();
         args.extend(["-filter_complex", &grafo, "-frames:v", "1", "-update", "1", "disco2.png"].map(String::from));
-        ffmpeg(ff, tmp, &args).map_err(|e| format!("No se pudo usar la carátula. {e}"))?;
+        ffmpeg(ff, tmp, &args, None).map_err(|e| format!("No se pudo usar la carátula. {e}"))?;
         disco_listo = "disco2.png";
 
         if usa_fondo_png {
@@ -782,7 +866,7 @@ fn crear_video(ff: &Ff, tmp: &Path, o: &Opciones, v: &Video) -> Res<()> {
             );
             let mut args: Vec<String> = ["-i", "fondo.png", "-i", caratula].map(String::from).to_vec();
             args.extend(["-filter_complex", &grafo, "-frames:v", "1", "-update", "1", "fondo2.png"].map(String::from));
-            ffmpeg(ff, tmp, &args).map_err(|e| format!("No se pudo usar la carátula. {e}"))?;
+            ffmpeg(ff, tmp, &args, None).map_err(|e| format!("No se pudo usar la carátula. {e}"))?;
             fondo_listo = "fondo2.png";
         }
     } else {
@@ -824,7 +908,7 @@ fn crear_video(ff: &Ff, tmp: &Path, o: &Opciones, v: &Video) -> Res<()> {
             "color=c=white@0.20:s={cw}x4:r=30,format=rgba[pista];color=c={acento_hex}:s={cw}x4:r=30,format=rgba[avance];\
              [pista][avance]overlay=x='-w+w*t/{dur:.3}':y=0:format=auto[barra];\
              [b3][barra]overlay={cx}:{py}:format=auto[b3b];\
-             [b3b][{punto}:v]overlay=x='{cx}+{cw}*t/{dur:.3}-{m}':y={ty}:format=auto[b4];",
+             [b3b][im{punto}]overlay=x='{cx}+{cw}*t/{dur:.3}-{m}':y={ty}:format=auto[b4];",
             m = PUNTO / 2,
             ty = py + 2 - PUNTO / 2
         );
@@ -837,26 +921,40 @@ fn crear_video(ff: &Ff, tmp: &Path, o: &Opciones, v: &Video) -> Res<()> {
         textos += &format!(",{}", texto("total.txt", &mm_ss(dur), &estilo, 22, &x, &y)?);
     }
 
+    let cierre = match v.duracion {
+        Some(t) if t > 4.0 => format!(",fade=t=out:st={:.3}:d=1.5", t - 1.5),
+        _ => String::new(),
+    };
+    let fijas: String = (imagenes.iter().enumerate())
+        .filter(|(_, (_, fija))| *fija)
+        .map(|(i, _)| format!("[{n}:v]loop=-1:1:0[im{n}];", n = i + 1))
+        .collect();
     let grafo = format!(
-        "{}{barra}[b4]{textos},fade=t=in:d=0.8,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[v]",
+        "{fijas}{}{barra}[b4]{textos},fade=t=in:d=0.8{cierre},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[v]",
         escena.replace("{filtro_disco}", &filtro_disco)
     );
 
     let mut args = vec!["-i".to_string(), ruta(v.audio)];
-    args.extend(["-loop", "1", "-framerate", "30", "-i", disco_listo].map(String::from));
-    for (archivo, bucle) in &imagenes {
-        if *bucle {
-            args.extend(["-loop", "1", "-framerate", "30"].map(String::from));
+    for (archivo, _) in &imagenes {
+        if archivo.ends_with(".gray") {
+            let medida = format!("{}x{}", cw / 12 * 2, d.ondas.1);
+            args.extend(["-f", "rawvideo", "-pix_fmt", "gray", "-s", &medida].map(String::from));
         }
-        args.extend(["-i", if *archivo == "FONDO" { fondo_listo } else { archivo }].map(String::from));
+        let archivo = match *archivo {
+            "DISCO" => disco_listo,
+            "FONDO" => fondo_listo,
+            otro => otro,
+        };
+        args.extend(["-framerate", "30", "-i", archivo].map(String::from));
     }
     args.extend(["-filter_complex", &grafo, "-map", "[v]", "-map", "0:a:0"].map(String::from));
     // Ajustes de subida que recomienda YouTube: H.264 High progresivo, 2 fotogramas B,
     // GOP cerrado de medio segundo, 4:2:0, color BT.709, AAC-LC estéreo a 48 kHz y
     // 384 kbps, y MP4 con el índice al principio y sin listas de edición.
-    // El tope de 12 Mb/s evita archivos enormes con las ondas, que tienen mucho detalle fino.
-    args.extend(["-c:v", "libx264", "-preset", "medium", "-crf", "17", "-r", "30"].map(String::from));
-    args.extend(["-maxrate", "12M", "-bufsize", "24M"].map(String::from));
+    // Compresión rápida pero con calidad de sobra: YouTube vuelve a comprimir. El tope de
+    // 16 Mb/s (el doble de lo que pide YouTube) evita archivos enormes con las ondas.
+    args.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "15", "-r", "30"].map(String::from));
+    args.extend(["-maxrate", "16M", "-bufsize", "32M"].map(String::from));
     args.extend(["-profile:v", "high", "-bf", "2", "-g", "15", "-flags", "+cgop"].map(String::from));
     args.extend(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"].map(String::from));
     args.extend(["-color_range", "tv"].map(String::from));
@@ -870,9 +968,7 @@ fn crear_video(ff: &Ff, tmp: &Path, o: &Opciones, v: &Video) -> Res<()> {
         Some(t) => args.extend(["-t".to_string(), format!("{t:.3}")]),
         None => args.push("-shortest".into()),
     }
-    args.push(ruta(v.destino));
-    ffmpeg(ff, tmp, &args)?;
-    Ok(())
+    ffmpeg_a(ff, tmp, args, v.destino, v.duracion)
 }
 
 // ───────────────────────── Programa ─────────────────────────
@@ -987,11 +1083,11 @@ fn ejecutar(o: Opciones) -> Res<()> {
     let base = entrada.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "cancion".into());
     let titulo = o.titulo.clone().or(info.titulo.clone()).unwrap_or_else(|| base.clone());
     let artista = o.artista.clone().or(info.artista.clone()).unwrap_or_default();
-    // WAV y FLAC conservan la frecuencia del original; los formatos con pérdida van a 44,1 o 48 kHz.
     // Los archivos se llaman «Artista - Título».
     let nombre = nombre_archivo(&artista, &titulo);
+    // WAV y FLAC conservan la frecuencia del original; los formatos con pérdida van a 44,1 o 48 kHz.
     let frecuencia = match o.formato.as_str() {
-        "wav" | "flac" => None,
+        "wav" | "flac" => info.frecuencia,
         _ => Some(if info.frecuencia == Some(44100) { 44100 } else { 48000 }),
     };
     let mut etiquetas: Vec<(&str, &str)> = vec![("title", &titulo)];
@@ -1001,13 +1097,13 @@ fn ejecutar(o: Opciones) -> Res<()> {
 
     println!("Canción: {titulo}{}", if artista.is_empty() { String::new() } else { format!(" — {artista}") });
     println!("Analizando la sonoridad…");
-    let m = medir(&ff, &tmp.0, &entrada, -14.0, -1.0)?;
+    let m = medir(&ff, &tmp.0, &entrada, None)?;
     println!("  Original: {:.1} LUFS, pico {:.1} dBTP, rango {:.1} LU\n", m.i, m.tp, m.lra);
 
     let informe = |nombre: &str, r: &Resultado, destino: &Path| {
         let detalle = match (&r.modo, r.ganancia) {
             (Modo::SinAjuste, _) => "sin ajustar".to_string(),
-            (Modo::Dinamica, _) => "ajuste dinámico".to_string(),
+            (Modo::Limitador, Some(g)) => format!("{g:+.1} dB con limitador"),
             (Modo::Limitada, Some(g)) => format!("{g:+.1} dB, al límite del pico"),
             (_, Some(g)) => format!("{g:+.1} dB"),
             _ => String::new(),
@@ -1021,10 +1117,10 @@ fn ejecutar(o: Opciones) -> Res<()> {
         );
     };
 
-    let (mut limitada, mut dinamica) = (false, false);
+    let (mut limitada, mut limitador) = (false, false);
     let mut anotar = |r: &Resultado| {
         limitada |= r.modo == Modo::Limitada;
-        dinamica |= r.modo == Modo::Dinamica;
+        limitador |= r.modo == Modo::Limitador;
     };
     if o.salida != Salida::Video {
         println!("Preparando el audio:");
@@ -1057,9 +1153,11 @@ fn ejecutar(o: Opciones) -> Res<()> {
         let d = Destino { archivo: &master, formato: "wav", frecuencia: Some(48000), etiquetas: &[] };
         let r = ajustar(&ff, &tmp.0, &entrada, ob, &m, &d, o.forzar)?;
         anotar(&r);
+        // La del WAV es exacta; la de un MP3 puede ser una estimación.
+        let duracion = leer_info(&ff, &master).duracion.or(info.duracion);
         let destino = ruta_salida(&dir, &nombre, "mp4", &entrada);
         println!("  Dibujando el disco y codificando; puede tardar unos minutos…");
-        let v = Video { audio: &master, destino: &destino, titulo: &titulo, artista: &artista, duracion: info.duracion };
+        let v = Video { audio: &master, destino: &destino, titulo: &titulo, artista: &artista, duracion };
         crear_video(&ff, &tmp.0, &o, &v)?;
         informe(if o.sin_ajuste { "Sin ajuste" } else { "Spotify" }, &r, &destino);
     }
@@ -1069,13 +1167,13 @@ fn ejecutar(o: Opciones) -> Res<()> {
             "\nNota: «al límite del pico» indica que la canción queda por debajo del nivel de la\n\
              plataforma porque subirla más superaría el pico máximo. La dinámica queda intacta, y\n\
              las plataformas tampoco la subirían más. Con --forzar-nivel se llega al nivel\n\
-             comprimiendo los picos."
+             rebajando los picos con un limitador."
         );
     }
-    if dinamica {
+    if limitador {
         println!(
-            "\nNota: «ajuste dinámico» indica que, para llegar al nivel pedido sin superar el pico\n\
-             máximo, se ha aplicado una ganancia variable que reduce algo la dinámica."
+            "\nNota: «con limitador» indica que, para llegar al nivel pedido, se han rebajado los picos\n\
+             que lo impedían. El resto de la canción sube por igual."
         );
     }
     println!("\nListo.");
