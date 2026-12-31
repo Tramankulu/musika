@@ -566,21 +566,27 @@ fn ajustar(ff: &Ff, tmp: &Path, entrada: &Path, ob: Option<&Objetivo>, m: &Medid
 /// nivel pedido. Limita a 192 kHz para controlar el pico real, no solo el de
 /// las muestras.
 fn limitar(ff: &Ff, tmp: &Path, entrada: &Path, ob: &Objetivo, m: &Medida, frecuencia: u32) -> Res<(String, Resultado)> {
-    // 0,2 dB de margen por lo que sube el pico al volver a la frecuencia original.
-    let techo = 10f64.powf((ob.pico - 0.2) / 20.0);
+    // El pico sube algo al volver a la frecuencia original, y cuánto depende de la
+    // versión de FFmpeg: se empieza con 0,2 dB de margen y se corrige con lo medido.
+    let mut techo = ob.pico - 0.2;
     let mut g = ob.lufs - m.i;
     let mut vuelta = 0;
     loop {
         let filtro = format!(
-            "aresample=192000,volume={g:.2}dB,alimiter=limit={techo:.4}:attack=5:release=60:level=disabled,aresample={frecuencia}"
+            "aresample=192000,volume={g:.2}dB,alimiter=limit={:.4}:attack=5:release=60:level=disabled,aresample={frecuencia}",
+            10f64.powf(techo / 20.0)
         );
         let r = medir(ff, tmp, entrada, Some(&filtro))?;
         let falta = ob.lufs - r.i;
+        let exceso = r.tp - ob.pico;
         vuelta += 1;
-        if falta.abs() < 0.1 || vuelta == 4 {
+        if (falta.abs() < 0.1 && exceso <= 0.0) || vuelta == 6 {
             return Ok((filtro, Resultado { lufs: r.i, pico: r.tp, ganancia: Some(g), modo: Modo::Limitador }));
         }
         g += falta;
+        if exceso > 0.0 {
+            techo -= exceso + 0.1;
+        }
     }
 }
 
