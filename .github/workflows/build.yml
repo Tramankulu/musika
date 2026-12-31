@@ -85,7 +85,7 @@ jobs:
           pgrep -a ffmpeg | cut -c1-80
           kill $pid
           sleep 3
-          ! pgrep ffmpeg
+          if pgrep ffmpeg; then exit 1; fi
           ls -A /tmp/v
           test -z "$(ls -A /tmp/v | grep -E 'larga.mp4|^\.musika')"
       - uses: actions/upload-artifact@v4

@@ -403,7 +403,7 @@ impl eframe::App for App {
                     ui.checkbox(&mut self.ajustar, "Ajustar el volumen para Spotify (−14 LUFS, pico −1 dB)");
                     ui.add_enabled(
                         self.ajustar,
-                        egui::Checkbox::new(&mut self.forzar, "Llegar siempre a ese nivel, aunque haya que comprimir"),
+                        egui::Checkbox::new(&mut self.forzar, "Llegar siempre a ese nivel, limitando los picos"),
                     );
                     if self.salida != Salida::Video {
                         ui.horizontal(|ui| {

@@ -61,7 +61,7 @@ musika <canción> [opciones]
 | `--color` | Color `RRGGBB` de la etiqueta y del fondo | `D9482B` |
 | `--lufs`, `--pico` | Nivel a medida (LUFS y dBTP) | — |
 | `--sin-ajuste` | No toca el volumen: deja el audio como en el original | ajusta |
-| `--forzar-nivel` | Llega siempre al nivel pedido aunque haya que comprimir | ganancia fija |
+| `--forzar-nivel` | Llega siempre al nivel pedido limitando los picos | ganancia fija |
 | `--diseno` | Diseño del vídeo: `tocadiscos` u `ondas` | `tocadiscos` |
 | `--fondo` | En el diseño tocadiscos: `tocadiscos` (chasis de aluminio) o `liso` | `tocadiscos` |
 | `--rpm` | Vueltas por minuto del disco en el vídeo | `8` |

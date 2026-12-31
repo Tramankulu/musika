@@ -364,7 +364,7 @@ fn construir(app: &gtk::Application) {
     // ── Audio ──
     let ajustar = gtk::CheckButton::with_label("Ajustar el volumen para Spotify (−14 LUFS, pico −1 dB)");
     ajustar.set_active(true);
-    let forzar = gtk::CheckButton::with_label("Llegar siempre a ese nivel, aunque haya que comprimir");
+    let forzar = gtk::CheckButton::with_label("Llegar siempre a ese nivel, limitando los picos");
     forzar.set_margin_start(24);
     let nombres: Vec<&str> = FORMATOS.iter().map(|f| f.1).collect();
     let formato = gtk::DropDown::from_strings(&nombres);

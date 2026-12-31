@@ -94,7 +94,7 @@ OPCIONES:
         --lufs <n>              Sonoridad a medida, p. ej. -14 (crea la salida «personalizado»)
         --pico <n>              Pico real máximo a medida en dBTP, p. ej. -1
         --sin-ajuste            No toca el volumen: deja el audio como está en el original
-        --forzar-nivel          Llega siempre al nivel pedido aunque haya que comprimir
+        --forzar-nivel          Llega siempre al nivel pedido limitando los picos
                                 (por defecto solo se aplica una ganancia fija)
         --diseno <tipo>         Diseño del vídeo:                        [por defecto: tocadiscos]
                                   tocadiscos  tocadiscos de aluminio con panel de reproductor
@@ -339,7 +339,10 @@ fn mostrar_avance(hecho: f64, inicio: Instant) {
     let faltan = mm_ss(inicio.elapsed().as_secs_f64() * (1.0 - hecho) / hecho);
     let pct = (hecho * 100.0) as u32;
     if VENTANA.load(Relaxed) {
-        println!("PROGRESO {pct} {faltan}");
+        // Si la ventana se ha cerrado, `println!` abortaría sin limpiar: se cancela.
+        if writeln!(io::stdout(), "PROGRESO {pct} {faltan}").is_err() {
+            CANCELADO.store(true, Relaxed);
+        }
     } else if io::stdout().is_terminal() {
         print!("\r  {pct:3} %  ·  faltan {faltan}   ");
         let _ = io::stdout().flush();
